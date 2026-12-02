@@ -105,6 +105,11 @@ Similarity detection and hashing:
 - **ODESS Hasher**: Advanced sketching algorithm
 - **Broder's Method**: MinHash-based similarity estimation
 
+### [`marline_palantir`](marline_palantir/)
+`PalantirOnline` deduplicates chunks as they are written using FastCDC with
+4/8/64 KiB minimum, target, and maximum sizes. It stores a Gdelta delta when its
+Zstd-compressed size is less than 90% of the compressed input chunk size.
+
 ### [`marline_delta`](marline_delta/)
 Delta encoding utilities and shared components.
 

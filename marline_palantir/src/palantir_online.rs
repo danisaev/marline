@@ -14,7 +14,10 @@ use std::hash::Hash;
 
 /// Minimum chunk size used by the online chunker; also the start of the
 /// feature-collection window inside each chunk.
-pub const CHUNK_MIN_SIZE: usize = 1024 * 512;
+pub const CHUNK_MIN_SIZE: usize = 4 * 1024;
+const CHUNK_AVG_SIZE: usize = 8 * 1024;
+const CHUNK_MAX_SIZE: usize = 64 * 1024;
+const MIN_DELTA_CHUNK_SIZE: usize = 16;
 
 pub trait OnlineSBC<
     S,
@@ -59,8 +62,7 @@ impl<S: SuperFeatureGenerator, E: PalantirEncoder, const N: usize> OnlineSBC<S, 
     for PalantirOnline<S, [u8; 32], E, N>
 {
     fn write(&mut self, data: &[u8]) -> Result<(), PalantirError> {
-        let chunker = FastCDC::new(data, CHUNK_MIN_SIZE, 1024 * 1024, 2 * 1024 * 1024);
-        // let chunker = FastCDC::new(&data, 1024 * 8, 16 * 1024, 32 * 1024);
+        let chunker = FastCDC::new(data, CHUNK_MIN_SIZE, CHUNK_AVG_SIZE, CHUNK_MAX_SIZE);
 
         for (chunk, sf_raw) in chunker {
             let chunk_data = &data[chunk.offset..chunk.offset + chunk.length].to_vec();
@@ -85,72 +87,48 @@ impl<S: SuperFeatureGenerator, E: PalantirEncoder, const N: usize> OnlineSBC<S, 
                         self.sf_gen.generate_from_raw(&sf_raw)
                     };
 
-                    match self.metadata_manager.lookup_super_features(&super_features) {
-                        Some((base_hash, _)) => {
-                            let entry = get_entry(
-                                &mut self.manifest_base,
-                                &self.delta_bases,
-                                &base_hash.hash,
-                            );
-
-                            let data = entry.get_data().to_vec();
-
-                            match entry.get_manifest() {
-                                Some(manifest) => {
-                                    let delta = self.encoder.encode_with_manifest(
-                                        chunk_data,
-                                        entry.get_data(),
-                                        manifest,
-                                    );
-                                    let delta_compressed =
-                                        zstd::encode_all(delta.as_slice(), 0).unwrap();
-                                    let simple_compressed =
-                                        zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let ratio = delta_compressed.len() as f64
-                                        / simple_compressed.len() as f64;
-                                    if ratio < self.fp_threshold {
-                                        let _ = self.target_map.insert(*hash, delta_compressed);
-                                        self.delta_bases.insert(*hash, base_hash.hash);
-                                        self.delta_stored += 1;
-                                    } else {
-                                        self.target_map.insert(*hash, chunk_data.clone());
-                                        let _ = &mut self
-                                            .manifest_base
-                                            .insert(*hash, Entry::from(chunk_data.clone()));
-                                    }
-                                }
-                                None => {
-                                    /*
-                                    let fp_table = E::generate_fp_table(&data);
-                                    let _ = self.manifest_base.insert(*hash, Entry::new(fp_table.clone(), chunk_data.clone()));
-
-                                    let delta = self
-                                        .encoder
-                                        .encode_with_manifest(chunk_data, &data, &fp_table.unwrap());
-                                        */
-
-                                    //let delta = self.encoder.encode(chunk_data, &data);
-
-                                    //let delta_compressed =
-                                    //   zstd::encode_all(delta.as_slice(), 0).unwrap();
-
-                                    // let delta_compressed = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
-                                    let delta_compressed = data;
-
-                                    let _ = self.target_map.insert(*hash, delta_compressed);
-                                    self.delta_bases.insert(*hash, base_hash.hash);
-                                    self.delta_stored += 1;
-                                }
+                    let mut encoded = None;
+                    if let Some((base_hash, _)) =
+                        self.metadata_manager.lookup_super_features(&super_features)
+                    {
+                        let entry =
+                            get_entry(&mut self.manifest_base, &self.delta_bases, &base_hash.hash);
+                        let base_data = entry.get_data();
+                        // Gdelta returns raw bytes for inputs shorter than one word.
+                        if chunk_data.len() >= MIN_DELTA_CHUNK_SIZE
+                            && base_data.len() >= MIN_DELTA_CHUNK_SIZE
+                        {
+                            let delta = match entry.get_manifest() {
+                                Some(manifest) => self
+                                    .encoder
+                                    .encode_with_manifest(chunk_data, base_data, manifest),
+                                None => self.encoder.encode(chunk_data, base_data),
+                            };
+                            let compress = |bytes: &[u8]| {
+                                zstd::encode_all(bytes, 0)
+                                    .map_err(|err| PalantirError::MetadataError(err.to_string()))
+                            };
+                            let delta_compressed = compress(&delta)?;
+                            let simple_compressed = compress(chunk_data)?;
+                            let ratio =
+                                delta_compressed.len() as f64 / simple_compressed.len() as f64;
+                            if ratio < self.fp_threshold {
+                                encoded = Some((base_hash.hash, delta_compressed));
                             }
                         }
+                    }
+
+                    match encoded {
+                        Some((base_hash, delta)) => {
+                            self.target_map.insert(*hash, delta);
+                            self.delta_bases.insert(*hash, base_hash);
+                            self.delta_stored += 1;
+                        }
                         None => {
-                            // let fp_table = E::generate_fp_table(&chunk.as_bytes());
-                            let fp_table = None;
-                            // let chunk_data = zstd::encode_all(chunk_data.as_slice(), 0).unwrap();
+                            self.manifest_base
+                                .insert(*hash, Entry::from(chunk_data.clone()))
+                                .map_err(|err| PalantirError::MetadataError(err.to_string()))?;
                             self.target_map.insert(*hash, chunk_data.clone());
-                            let _ = &self
-                                .manifest_base
-                                .insert(*hash, Entry::new(fp_table, chunk_data.clone()));
                         }
                     }
 
@@ -222,6 +200,54 @@ impl<
     /// features collected during chunking are reused (`generate_from_raw`).
     pub fn set_naive(&mut self, naive: bool) {
         self.naive = naive;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::GdeltaEncoder;
+    use crate::lifecycle_manager::LifecycleManager;
+    use crate::sf_generator::PalantirHasher;
+    use marline_scrub::decoder::{Decoder, GdeltaDecoder};
+
+    #[test]
+    fn test_online_delta_against_base_without_manifest_round_trips() {
+        let mut online = PalantirOnline::new(
+            PalantirHasher::new(7, vec![4, 3, 2]),
+            GdeltaEncoder,
+            TierConfig { tier_list: [4, 3, 2], features_num: None },
+            LifecycleManager::<3>::default_configs(),
+            SearchConfig::default(),
+        );
+        // Buffers at or below the minimum size produce the same raw features.
+        let mut state = 0x12345678_u32;
+        let base: Vec<u8> = (0..CHUNK_MIN_SIZE)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut modified = base.clone();
+        modified[CHUNK_MIN_SIZE / 2] ^= 1;
+        let hash = *blake3::hash(&modified).as_bytes();
+
+        online.write(&base).unwrap();
+        online.write(&modified).unwrap();
+        assert_eq!(online.delta_bases.get(&hash), Some(blake3::hash(&base).as_bytes()));
+        let delta = &online.target_map[&hash];
+        assert!(delta.len() < modified.len());
+        assert_eq!(GdeltaDecoder::new(true).decode_chunk(base, delta), modified);
+
+        let stored = online.bytes_stored();
+        online.write(&modified).unwrap();
+        assert_eq!(online.bytes_stored(), stored);
+
+        let short = b"short";
+        let short_hash = blake3::hash(short);
+        online.write(short).unwrap();
+        assert!(!online.delta_bases.contains_key(short_hash.as_bytes()));
+        assert_eq!(online.target_map[short_hash.as_bytes()], short);
     }
 }
 
